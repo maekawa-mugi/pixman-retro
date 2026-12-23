@@ -31,17 +31,24 @@ extern void ee_mmi_over_quads (uint32_t *dst, const uint32_t *src,
 extern void ee_mmi_8888_to_0565_quads (uint16_t *dst, const uint32_t *src,
                                        unsigned int quads, const uint32_t *masks);
 
+/* Variants for sources that are not 16-byte aligned: (src & 15) != 0. */
+extern void ee_mmi_over_quads_unaligned (uint32_t *dst, const uint32_t *src,
+                                         unsigned int quads,
+                                         const uint16_t *constants);
+extern void ee_mmi_8888_to_0565_quads_unaligned (uint16_t *dst,
+                                                 const uint32_t *src,
+                                                 unsigned int quads,
+                                                 const uint32_t *masks);
+
 /* Read-only, 16-byte-aligned literal vectors passed to assembly in a3. */
 static const uint16_t over_constants[16] __attribute__((aligned(16))) =
 {
     255, 255, 255, 255, 255, 255, 255, 255,
     128, 128, 128, 128, 128, 128, 128, 128
 };
-static const uint32_t convert_masks[12] __attribute__((aligned(16))) =
+static const uint32_t convert_masks[4] __attribute__((aligned(16))) =
 {
-    0x0000f800, 0x0000f800, 0x0000f800, 0x0000f800,
-    0x000007e0, 0x000007e0, 0x000007e0, 0x000007e0,
-    0x0000001f, 0x0000001f, 0x0000001f, 0x0000001f
+    0x0000f800, 0x0000f800, 0x0000f800, 0x0000f800
 };
 
 static force_inline void
@@ -73,10 +80,10 @@ over_span (uint32_t *dst, const uint32_t *src, size_t n)
 {
     unsigned int blocks;
 
-    /* LQ and SQ mask away low address bits on the EE.
-     * No 128-bit access is made unless both operands are aligned.
+    /* LQ and SQ mask away low address bits on the EE. The destination is
+     * aligned here; a source that is not uses the QFSRV kernel.
      */
-    if (n < 8 || (((uintptr_t)dst ^ (uintptr_t)src) & 15) ||
+    if (n < 8 ||
         (dst != src && spans_overlap (src, n * 4, dst, n * 4)))
     {
         while (n--)
@@ -93,7 +100,10 @@ over_span (uint32_t *dst, const uint32_t *src, size_t n)
     blocks = (unsigned int)(n / 4);
     if (blocks)
     {
-        ee_mmi_over_quads (dst, src, blocks, over_constants);
+        if ((uintptr_t)src & 15)
+            ee_mmi_over_quads_unaligned (dst, src, blocks, over_constants);
+        else
+            ee_mmi_over_quads (dst, src, blocks, over_constants);
         dst += (size_t)blocks * 4;
         src += (size_t)blocks * 4;
         n -= (size_t)blocks * 4;
@@ -128,17 +138,18 @@ extern void ee_mmi_over_8888_0565_quads (uint16_t *dst,
                                             const uint32_t *src,
                                             unsigned int blocks,
                                             const uint32_t *constants);
+extern void ee_mmi_over_8888_0565_quads_unaligned (uint16_t *dst,
+                                                   const uint32_t *src,
+                                                   unsigned int blocks,
+                                                   const uint32_t *constants);
 
 /* Bit-accurate RGB565 expansion, OVER and reduction in one EE MMI loop. */
-static const uint32_t over_565_constants[28] __attribute__((aligned(16))) =
+static const uint32_t over_565_constants[16] __attribute__((aligned(16))) =
 {
     0x001f001f, 0x001f001f, 0x001f001f, 0x001f001f,
     0x003f003f, 0x003f003f, 0x003f003f, 0x003f003f,
     0x00ff00ff, 0x00ff00ff, 0x00ff00ff, 0x00ff00ff,
-    0x00800080, 0x00800080, 0x00800080, 0x00800080,
-    0x0000f800, 0x0000f800, 0x0000f800, 0x0000f800,
-    0x000007e0, 0x000007e0, 0x000007e0, 0x000007e0,
-    0x0000001f, 0x0000001f, 0x0000001f, 0x0000001f
+    0x00800080, 0x00800080, 0x00800080, 0x00800080
 };
 
 /* RGB565 and BGR565 use the same bit extraction: the two 8888 channel
@@ -147,7 +158,6 @@ static void
 convert_span (uint16_t *dst, const uint32_t *src, size_t n)
 {
     unsigned int blocks;
-    size_t peeled = 0;
 
     /* If the source and destination alias, preserve the original C
      * fast path's forward traversal rather than vector-read ahead. */
@@ -160,27 +170,22 @@ convert_span (uint16_t *dst, const uint32_t *src, size_t n)
 
     if (n >= 32)
     {
-        /* Source alignment repeats every four pixels and destination
-         * alignment every eight. Try at most eight scalar pixels. */
-        while (n && peeled < 8 &&
-               (((uintptr_t)dst | (uintptr_t)src) & 15))
+        /* Align the destination; at most seven scalar pixels. */
+        while ((uintptr_t)dst & 15)
         {
             *dst++ = convert_8888_to_0565 (*src++);
-            ++peeled;
             --n;
         }
 
-        if ((((uintptr_t)dst | (uintptr_t)src) & 15) == 0)
-        {
-            blocks = (unsigned int)(n / 8);
-            if (blocks)
-            {
-                ee_mmi_8888_to_0565_quads (dst, src, blocks, convert_masks);
-                src += (size_t)blocks * 8;
-                dst += (size_t)blocks * 8;
-                n -= (size_t)blocks * 8;
-            }
-        }
+        blocks = (unsigned int)(n / 8);
+        if ((uintptr_t)src & 15)
+            ee_mmi_8888_to_0565_quads_unaligned (dst, src, blocks,
+                                                 convert_masks);
+        else
+            ee_mmi_8888_to_0565_quads (dst, src, blocks, convert_masks);
+        src += (size_t)blocks * 8;
+        dst += (size_t)blocks * 8;
+        n -= (size_t)blocks * 8;
     }
 
     while (n--)
@@ -261,7 +266,7 @@ masked_solid_span (uint32_t *dst, const uint8_t *mask, size_t n,
     }
 
     /* SQ/LQ silently round down addresses on the EE. A8 mask loads in
-     * the fused kernel are four independent LBU and need no alignment.
+     * the fused kernel are LWR/LWL pairs and need no alignment.
      */
     while (n && ((uintptr_t)dst & 15))
     {
@@ -290,22 +295,18 @@ ee_mmi_composite_over_n_8_8888 (pixman_implementation_t *imp,
     PIXMAN_COMPOSITE_ARGS (info);
     uint32_t *dst_line, color;
     uint8_t *mask_line;
-    uint32_t constants[16] __attribute__((aligned(16)));
-    uint32_t alpha_word;
+    uint32_t constants[12] __attribute__((aligned(16)));
     int dst_stride, mask_stride, row, i;
 
     color = _pixman_image_get_solid (imp, src_image, dest_image->bits.format);
     if (color == 0)
         return;
 
-    alpha_word = color >> 24;
-    alpha_word |= alpha_word << 16;
     for (i = 0; i < 4; ++i)
     {
         constants[i] = color;
         constants[i + 4] = 0x00800080u;
-        constants[i + 8] = alpha_word;
-        constants[i + 12] = 0x00ff00ffu;
+        constants[i + 8] = 0x00ff00ffu;
     }
 
     PIXMAN_IMAGE_GET_LINE (dest_image, dest_x, dest_y, uint32_t,
@@ -323,10 +324,8 @@ ee_mmi_composite_over_n_8_8888 (pixman_implementation_t *imp,
 }
 
 /*
- * Premultiplied 8888 OVER into 565. For groups of eight pixels we
- * unpack RGB565 into two aligned 32-bit quads, use the existing OVER
- * MMI kernel on both, then pack the results using the existing 565
- * conversion kernel. This intentionally reuses the bit-exact kernels.
+ * Premultiplied 8888 OVER into 565. The EE MMI kernels expand, blend and
+ * repack eight pixels at a time in registers.
  */
 static force_inline void
 over_565_pixel (uint16_t *dst, uint32_t s)
@@ -351,8 +350,7 @@ over_565_pixel (uint16_t *dst, uint32_t s)
 static void
 over_565_span (uint16_t *dst, const uint32_t *src, size_t n)
 {
-    uint32_t src_quads[8] __attribute__((aligned(16)));
-    unsigned int i;
+    unsigned int blocks;
 
     if (n < 32 || spans_overlap (src, n * 4, dst, n * 2))
     {
@@ -361,46 +359,22 @@ over_565_span (uint16_t *dst, const uint32_t *src, size_t n)
         return;
     }
 
-    /* The fused 565 MMI kernel requires aligned destination stores.
-     * Unaligned 8888 source is staged alone: no scalar expansion of the
-     * RGB565 destination and no two-stage 8888 OVER + 565 conversion.
-     */
-    while (n && ((uintptr_t)dst & 15))
+    /* The 565 MMI kernels require an aligned destination. */
+    while ((uintptr_t)dst & 15)
     {
         over_565_pixel (dst++, *src++);
         --n;
     }
 
-    /* Direct 565 expansion + blend + 565 packing when source and
-     * destination are both 16-byte aligned. No scratch or extra calls.
-     * Other alignments retain the tested staged EE MMI path.
-     */
-    if (n >= 8 && (((uintptr_t)src & 15) == 0))
-    {
-        unsigned int blocks = (unsigned int)(n / 8);
-        ee_mmi_over_8888_0565_quads (dst, src, blocks, over_565_constants);
-        dst += (size_t)blocks * 8;
-        src += (size_t)blocks * 8;
-        n -= (size_t)blocks * 8;
-    }
+    blocks = (unsigned int)(n / 8);
+    if ((uintptr_t)src & 15)
+        ee_mmi_over_8888_0565_quads_unaligned (dst, src, blocks,
+                                               over_565_constants);
     else
-    {
-        while (n >= 8)
-        {
-            /* Load 8 possibly unaligned source pixels into one aligned
-             * 32-byte block, then perform the complete blend in registers.
-             * Preserve source/destination nonoverlap checks above.
-             */
-            for (i = 0; i < 8; ++i)
-                src_quads[i] = src[i];
-
-            ee_mmi_over_8888_0565_quads (dst, src_quads, 1,
-                                           over_565_constants);
-            dst += 8;
-            src += 8;
-            n -= 8;
-        }
-    }
+        ee_mmi_over_8888_0565_quads (dst, src, blocks, over_565_constants);
+    dst += (size_t)blocks * 8;
+    src += (size_t)blocks * 8;
+    n -= (size_t)blocks * 8;
 
     while (n--)
         over_565_pixel (dst++, *src++);

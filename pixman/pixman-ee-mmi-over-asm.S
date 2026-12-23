@@ -2,113 +2,192 @@
  * PlayStation 2 Emotion Engine 128-bit MMI: OVER and 8888 -> 0565.
  * o32 ABI: a0 dst, a1 src, a2 block count, a3 aligned constants.
  * Caller-saved GPRs only. PMULTH writes the EE 128-bit HI/LO pair.
- * All memory operands of LQ/SQ are 16-byte aligned.
+ * Destinations are 16-byte aligned; sources are too, except where noted.
  */
     .text
     .set noreorder
 
 /* Four premultiplied 8888 pixels per 16-byte block.
  *
- * Alpha replication uses PSRLW, PEXTLW/PEXTUW, PSLLW and POR.
- * PXOR with 0x00ff yields (255 - alpha) in each 16-bit halfword.
+ * Destination bytes are split into even (B,R) and odd (G,A) halfword lanes,
+ * so one inverse-alpha vector, replicated within each pixel, serves both.
+ * PNOR + PSRLW + PINTEH yields (255 - alpha) in every halfword.
  *
- * PMULTH produces eight signed-16 x signed-16 products, each <=65025.
- * PMFHL.LH extracts their low 16 bits (the full product fits in 16 bits).
+ * PMULTH products are <= 65025, so PMFHL.LH keeps them exactly.
  * Rounded division by 255, exactly as Pixman:
  *       v = product + 128; v = (v + (v >> 8)) >> 8.
  * The maximum intermediate is 65407, so PADDUH does not saturate.
+ * a3 = {8 x 0x00ff, 8 x 0x0080}.
  */
-    .align 2
+    .p2align 4
     .globl ee_mmi_over_quads
     .ent ee_mmi_over_quads
 ee_mmi_over_quads:
-    beqz    $a2, 2f
+    beqz    $6, 2f
      nop
-    lq      $v0, 0($a3)       /* eight 0x00ff halfwords */
-    lq      $v1, 16($a3)      /* eight 0x0080 halfwords */
+    lq      $2, 0($7)
+    lq      $3, 16($7)
+    psllh   $7, $2, 8           /* 0xff00 */
+    .p2align 4
 1:
-    lq      $8, 0($a1)       /* source pixels 0 .. 3 */
-    lq      $9, 0($a0)       /* destination pixels 0 .. 3 */
-    psrlw   $10, $8, 24      /* alpha per 32-bit pixel */
-    pextlw  $11, $10, $10     /* repeat alpha words of pixel 0/1 */
-    pextuw  $12, $10, $10     /* repeat alpha words of pixel 2/3 */
-    psllw   $24, $11, 16
-    por     $11, $11, $24     /* repeat alpha to each 16-bit lane */
-    pxor    $11, $11, $v0     /* inverse alpha, pixels 0/1 */
-    psllw   $24, $12, 16
-    por     $12, $12, $24
-    pxor    $12, $12, $v0     /* inverse alpha, pixels 2/3 */
-    pextlb  $13, $zero, $9   /* zero-extend first 8 destination bytes */
-    pextub  $14, $zero, $9   /* zero-extend last 8 destination bytes */
-
-    pmulth  $15, $13, $11
-    addiu   $a1, $a1, 16
-    pmfhl.lh $15
-    padduh  $15, $15, $v1
-    psrlh   $24, $15, 8
-    padduh  $15, $15, $24
-    psrlh   $25, $15, 8      /* two pixels in eight 16-bit lanes */
-
-    pmulth  $15, $14, $12
-    addiu   $a2, $a2, -1
-    pmfhl.lh $15
-    padduh  $15, $15, $v1
-    psrlh   $24, $15, 8
-    padduh  $15, $15, $24
-    psrlh   $15, $15, 8
-    ppacb   $15, $15, $25    /* low 64-bit: pixel 0/1, high: 2/3 */
-    paddub  $8, $8, $15   /* src + rounded(dst * inv_alpha) */
-    sq      $8, 0($a0)
-    addiu   $a0, $a0, 16
-    bnez    $a2, 1b
-     nop
+    lq      $8, 0($5)
+    lq      $9, 0($4)
+    pnor    $10, $8, $0
+    psrlw   $10, $10, 24        /* 255 - alpha */
+    pand    $11, $9, $2         /* dst B,R */
+    pinteh  $10, $10, $10       /* replicate to both halfwords */
+    pmulth  $0, $11, $10
+    psrlh   $12, $9, 8          /* dst G,A */
+    addiu   $5, $5, 16
+    addiu   $6, $6, -1
+    pmfhl.lh $11
+    pmulth  $0, $12, $10
+    padduh  $11, $11, $3
+    psrlh   $13, $11, 8
+    padduh  $11, $11, $13
+    pmfhl.lh $12
+    psrlh   $11, $11, 8
+    padduh  $12, $12, $3
+    psrlh   $13, $12, 8
+    padduh  $12, $12, $13
+    pand    $12, $12, $7
+    por     $11, $11, $12
+    paddub  $8, $8, $11
+    addiu   $4, $4, 16
+    bnez    $6, 1b
+    sq      $8, -16($4)
 2:
-    jr      $ra
+    jr      $31
      nop
     .end ee_mmi_over_quads
 
-/* Eight 8888 pixels (32 bytes) -> eight 0565 pixels (16 bytes).
- * R5G6B5 = ((p >> 8)&0xf800) | ((p >> 5)&0x07e0) | ((p >> 3)&0x1f).
- * Correct for the matching RGB or BGR channel order.
+/* As ee_mmi_over_quads, for a source with (a1 & 15) != 0. QFSRV joins
+ * consecutive aligned quads; every LQ touches a quad that holds at least one
+ * requested pixel. Clobbers SA.
  */
-    .align 2
+    .p2align 4
+    .globl ee_mmi_over_quads_unaligned
+    .ent ee_mmi_over_quads_unaligned
+ee_mmi_over_quads_unaligned:
+    beqz    $6, 2f
+     nop
+    lq      $2, 0($7)
+    lq      $3, 16($7)
+    psllh   $7, $2, 8
+    lq      $14, 0($5)
+    mtsab   $5, 0
+    .p2align 4
+1:
+    lq      $15, 16($5)
+    lq      $9, 0($4)
+    qfsrv   $8, $15, $14
+    por     $14, $15, $0
+    pnor    $10, $8, $0
+    psrlw   $10, $10, 24
+    pand    $11, $9, $2
+    pinteh  $10, $10, $10
+    pmulth  $0, $11, $10
+    psrlh   $12, $9, 8
+    addiu   $5, $5, 16
+    addiu   $6, $6, -1
+    pmfhl.lh $11
+    pmulth  $0, $12, $10
+    padduh  $11, $11, $3
+    psrlh   $13, $11, 8
+    padduh  $11, $11, $13
+    pmfhl.lh $12
+    psrlh   $11, $11, 8
+    padduh  $12, $12, $3
+    psrlh   $13, $12, 8
+    padduh  $12, $12, $13
+    pand    $12, $12, $7
+    por     $11, $11, $12
+    paddub  $8, $8, $11
+    addiu   $4, $4, 16
+    bnez    $6, 1b
+    sq      $8, -16($4)
+2:
+    jr      $31
+     nop
+    .end ee_mmi_over_quads_unaligned
+
+/* Eight 8888 pixels (32 bytes) -> eight 0565 pixels (16 bytes).
+ * PPACH gathers G:B and A:R halfwords, then all eight pixels are packed
+ * together: R5G6B5 = ((p >> 8)&0xf800) | ((p >> 5)&0x07e0) | ((p >> 3)&0x1f).
+ * Correct for the matching RGB or BGR channel order.
+ * a3 = {4 x 0x0000f800}.
+ */
+    .p2align 4
     .globl ee_mmi_8888_to_0565_quads
     .ent ee_mmi_8888_to_0565_quads
 ee_mmi_8888_to_0565_quads:
-    beqz    $a2, 2f
+    beqz    $6, 2f
      nop
-    lq      $v0, 0($a3)
-    lq      $v1, 16($a3)
-    lq      $25, 32($a3)
+    lq      $2, 0($7)           /* 4 x 0x0000f800 (existing convert_masks) */
+    pinteh  $2, $2, $2
+    .p2align 4
 1:
-    lq      $8, 0($a1)
-    lq      $9, 16($a1)
-    psrlw   $10, $8, 8
-    pand    $10, $10, $v0
-    psrlw   $11, $8, 5
-    pand    $11, $11, $v1
+    lq      $8, 0($5)
+    lq      $9, 16($5)
+    addiu   $4, $4, 16
+    addiu   $5, $5, 32
+    ppach   $10, $9, $8         /* G:B x8 */
+    psrlw   $8, $8, 16
+    psrlw   $9, $9, 16
+    ppach   $11, $9, $8         /* A:R x8 */
+    psllh   $12, $10, 8
+    psrlh   $12, $12, 11
+    psrlh   $10, $10, 10
+    psllh   $10, $10, 5
+    psllh   $11, $11, 8
+    pand    $11, $11, $2
+    por     $10, $10, $12
     por     $10, $10, $11
-    psrlw   $11, $8, 3
-    pand    $11, $11, $25
-    por     $10, $10, $11
-
-    psrlw   $12, $9, 8
-    pand    $12, $12, $v0
-    psrlw   $13, $9, 5
-    pand    $13, $13, $v1
-    por     $12, $12, $13
-    psrlw   $13, $9, 3
-    pand    $13, $13, $25
-    por     $12, $12, $13
-
-    ppach   $10, $12, $10
-    sq      $10, 0($a0)
-    addiu   $a0, $a0, 16
-    addiu   $a1, $a1, 32
-    addiu   $a2, $a2, -1
-    bnez    $a2, 1b
-     nop
+    addiu   $6, $6, -1
+    bnez    $6, 1b
+    sq      $10, -16($4)
 2:
-    jr      $ra
+    jr      $31
      nop
     .end ee_mmi_8888_to_0565_quads
+
+/* As ee_mmi_8888_to_0565_quads, for a source with (a1 & 15) != 0.
+ * Clobbers SA.
+ */
+    .p2align 4
+    .globl ee_mmi_8888_to_0565_quads_unaligned
+    .ent ee_mmi_8888_to_0565_quads_unaligned
+ee_mmi_8888_to_0565_quads_unaligned:
+    beqz    $6, 2f
+     nop
+    lq      $2, 0($7)           /* 4 x 0x0000f800 (existing convert_masks) */
+    pinteh  $2, $2, $2
+    lq      $24, 0($5)
+    mtsab   $5, 0
+    .p2align 4
+1:
+    lq      $25, 16($5)
+    qfsrv   $8, $25, $24
+    lq      $24, 32($5)
+    qfsrv   $9, $24, $25
+    addiu   $4, $4, 16
+    addiu   $5, $5, 32
+    ppach   $10, $9, $8         /* G:B x8 */
+    psrlw   $8, $8, 16
+    psrlw   $9, $9, 16
+    ppach   $11, $9, $8         /* A:R x8 */
+    psllh   $12, $10, 8
+    psrlh   $12, $12, 11
+    psrlh   $10, $10, 10
+    psllh   $10, $10, 5
+    psllh   $11, $11, 8
+    pand    $11, $11, $2
+    por     $10, $10, $12
+    por     $10, $10, $11
+    addiu   $6, $6, -1
+    bnez    $6, 1b
+    sq      $10, -16($4)
+2:
+    jr      $31
+     nop
+    .end ee_mmi_8888_to_0565_quads_unaligned
